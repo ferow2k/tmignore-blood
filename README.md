@@ -26,6 +26,21 @@ build skips applying the diff and saving the cache.
 
 [Methodology, individual measurements, and reproduction steps](docs/benchmarks.md)
 
+## Install on Apple Silicon
+
+Download the `.tar.gz` archive and `SHA256SUMS.txt` from
+[GitHub Releases](https://github.com/ferow2k/tmignore-blood/releases/latest).
+In the directory containing both files:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+mkdir -p ~/.local/bin
+tar -xzf tmignore-blood-v0.1.0-macos-arm64.tar.gz -C ~/.local/bin tmignore-blood
+~/.local/bin/tmignore-blood run --dry-run --details
+```
+
+The binary is not notarized. To build it yourself, follow the steps below.
+
 ## Build and try
 
 Tested on Apple Silicon with macOS 15 or later. Install Apple's Command

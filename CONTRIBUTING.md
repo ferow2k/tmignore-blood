@@ -40,6 +40,23 @@ and caches. CI runs `make test` on macOS. To use a toolchain outside
 See [the benchmark guide](docs/benchmarks.md) to compare full scans with
 the original Swift tmignore and tmignore-rs on generated repositories.
 
+## Publishing a release
+
+Set the same version in `package.blood`, `src/cli.blood` (help), and
+`src/main.blood` (`--version`). After merging to `main`, tag the tested
+commit and push just that tag, for example:
+
+```sh
+git tag -a v0.1.0 -m "tmignore-blood 0.1.0"
+git push origin v0.1.0
+```
+
+CI runs `make test`, checks the `vMAJOR.MINOR.PATCH` tag against the
+manifest and executable, and publishes the tested macOS arm64 archive and
+`SHA256SUMS.txt` to GitHub Releases. Only the publishing job has write
+access. For a local packaging check, run `make build` followed by
+`bash tools/package-release.sh v0.1.0` and inspect `dist/`.
+
 ## Compare with tmignore-rs
 
 With `tmignore-rs` installed and configured:
