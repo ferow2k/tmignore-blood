@@ -57,6 +57,11 @@ manifest and executable, and publishes the tested macOS arm64 archive and
 access. For a local packaging check, run `make build` followed by
 `bash tools/package-release.sh v0.1.0` and inspect `dist/`.
 
+If a tag run fails before publishing because the macOS runner is unavailable,
+retry from `main` on the alternate runner with
+`gh workflow run ci.yml --ref main -f tag=v0.1.0`. The workflow checks out
+and tests the existing tag. It does not replace an existing release.
+
 ## Compare with tmignore-rs
 
 With `tmignore-rs` installed and configured:
