@@ -59,7 +59,7 @@ access. For a local packaging check, run `make build` followed by
 
 If a tag run fails before publishing because the macOS runner is unavailable,
 retry from `main` on the alternate runner with
-`gh workflow run ci.yml --ref main -f tag=v0.1.0`. The workflow checks out
+`gh workflow run ci.yml --ref main -f tag=v0.1.0 -f runner=macos-26`. The workflow checks out
 and tests the existing tag. It does not replace an existing release.
 
 ## Compare with tmignore-rs
