@@ -9,7 +9,7 @@ if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || $tag != "v$version" ||
     exit 1
 fi
 
-lipo -verify_arch arm64 tmignore-blood
+lipo tmignore-blood -verify_arch arm64
 archive="tmignore-blood-${tag}-macos-arm64.tar.gz"
 mkdir -p dist
 COPYFILE_DISABLE=1 tar -czf "dist/$archive" tmignore-blood README.md LICENSE
