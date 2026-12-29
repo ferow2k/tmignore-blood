@@ -1,0 +1,61 @@
+namespace tmignore_blood
+
+priv fn execute(opt: Options) needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cmd = opt.args[0].clone()
+    let sub = opt.args.get_cloned(1) ?? ""
+    let count = opt.args.len()
+    if cmd == "help" { std.sys.Stdio.write_out("$HELP\n")?; return }
+    if cmd == "version" { std.sys.Stdio.write_out("tmignore-blood 0.1.0\n")?; return }
+    if cmd == "path" && count == 2 {
+        if sub == "cache" { std.sys.Stdio.write_out("${opt.cache}\n")?; return }
+        if sub == "config" { std.sys.Stdio.write_out("${opt.config}\n")?; return }
+    }
+    if cmd == "list" && count == 1 {
+        let sep = if opt.zero { "\0" } else { "\n" }
+        for path in load(opt.cache)?.paths { std.sys.Stdio.write_out("$path$sep")? }
+        return
+    }
+    if cmd == "stats" && count == 2 {
+        let cache = load(opt.cache)?
+        if sub == "last-update" { std.sys.Stdio.write_out("${cache.last_update}\n")?; return }
+        if sub == "size" {
+            let size = total(cache.paths)?
+            let text = if opt.human { pretty(size) } else { "$size" }
+            std.sys.Stdio.write_out("$text\n")?
+            return
+        }
+    }
+    if cmd == "check" && count > 1 { check_paths(opt, config(opt)?, load(opt.cache)?)?; return }
+    if !(cmd == "import" && count <= 2) && !(count == 1 && (cmd == "run" || cmd == "monitor" || cmd == "reset")) {
+        fail invalid("invalid arguments; use --help")
+    }
+    if (opt.full || opt.update_index) && cmd != "run" { fail invalid("index options require run") }
+    if opt.zero && (cmd != "run" || !opt.dry || opt.verify) { fail invalid("use -0 with list or run --dry-run without --verify") }
+    if !opt.dry || opt.update_index {
+        std.sys.Fs.make_dir_all(std.path.parent(opt.cache) ?? ".")?
+        provide { std.mem.Arena } {
+            if Mac.lock(std.ffi.CStr.from_str("${opt.cache}.lock")?) != 0 { fail invalid("cannot lock ${opt.cache}") }
+        }
+    }
+    if cmd == "import" { import_cache(opt)?; return }
+    if cmd == "reset" { sync(opt, std.Set.new(), load(opt.cache)?, [], std.Set.new())?; return }
+    if cmd == "run" { run_once(opt, config(opt)?, load(opt.cache)?)?; return }
+
+    monitor(opt)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Mac, std.tasks.PoolTasks, std.os.Libc } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let args = std.os.args()
+        try {
+            execute(parse(args, home)?)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.write_err_bytes("tmignore-blood: $path ($kind)\n")?; 1 }
+            std.Malformed { at } => { std.sys.Stdio.write_err_bytes("Invalid input at byte $at\n")?; 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.write_err_bytes("Invalid config or cache JSON\n")?; 1 }
+        }
+    }
+}

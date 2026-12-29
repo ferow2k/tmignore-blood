@@ -1,0 +1,47 @@
+namespace tmignore_blood
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+@derive(std.Json)
+priv struct Cache {
+    paths: Vec<str> = []
+    last_update: str = "never"
+}
+
+priv fn load(path: str) -> Cache needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Cache {} }
+    let cache: Cache = std.json.decode(std.sys.Fs.read_text(path)?)?
+    for p in cache.paths { validate_path(p)? }
+    cache
+}
+
+priv fn validate_path(p: str) fails { std.sys.IoError } {
+    if !p.starts_with("/") || p == "/" || p.contains("\0") || std.path.normalize(p) != p {
+        fail invalid("invalid cache path: $p")
+    }
+}
+
+priv fn import_cache(opt: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(opt.cache)? { fail invalid("cache already exists: ${opt.cache}") }
+    let src = opt.args.get_cloned(1) ?? "${opt.home}/Library/Caches/tmignore-rs/cache.db"
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-readonly", "-init", "/dev/null", std.path.resolve(src)?,
+        "SELECT DISTINCT hex(path) FROM paths ORDER BY 1"]
+    let result = std.sys.run_bytes(cmd, 0)?
+    if result.truncated || result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail invalid("failed to read tmignore-rs cache: $src")
+    }
+    let cache = Cache {}
+    for line in std.text.from_utf8_slice(result.stdout)?.lines() {
+        let p = std.text.from_utf8_slice(std.enc.hex_decode_vec(line)?)?
+        validate_path(p)?
+        cache.paths.push(p)
+    }
+    if !opt.dry { save(opt.cache, std.json.encode(cache))? }
+    std.sys.Stdio.write_out("Found ${cache.paths.len()} tmignore-rs exclusions\n")?
+}

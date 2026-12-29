@@ -1,0 +1,67 @@
+namespace tmignore_blood
+
+priv fn backup(path: str, action: i32) -> i32 needs { Mac } fails { std.Malformed } {
+    provide { std.mem.Arena } { Mac.backup(std.ffi.CStr.from_str(path)?, action) }
+}
+
+priv fn sync(opt: Options, desired: std.Set<str>, cache: Cache, scope: Vec<str>, skipped: std.Set<str>)
+    needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let old: std.Set<str> = std.Set.new()
+    for p in cache.paths { let _ = old.insert(p.clone()) }
+    if !opt.dry {
+        let cmd = std.sys.command("/usr/bin/tmutil")
+        cmd.args = ["status"]
+        loop {
+            let status = std.sys.run_bytes(cmd, 65536)?
+            if status.status != (std.sys.Exit.Code { code: 0 }) { fail invalid("Time Machine status unavailable") }
+            let text = std.text.from_utf8_slice(status.stdout)?
+            if text.contains("Running = 0") { break }
+            if opt.args[0] != "monitor" || !text.contains("Running = 1") {
+                fail invalid("Time Machine is running or status is unavailable")
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 30000000000 })
+        }
+    }
+    let next: Vec<str> = []
+    let removed: u64 = 0
+    let added: u64 = 0
+    let errors: u64 = 0
+    for p in cache.paths {
+        if desired.contains(p) { continue }
+        if (!scope.is_empty() && !under(p, scope)) || inaccessible(p, skipped) { next.push(p.clone()); continue }
+        if opt.details { std.sys.Stdio.write_out("- $p\n")? }
+        if !opt.dry && std.sys.Fs.exists(p)? && backup(p, 0)? != 0 {
+            std.sys.Stdio.write_err_bytes("Cannot remove exclusion: $p\n")?
+            next.push(p.clone())
+            errors += 1
+        } else { removed += 1 }
+    }
+    for p in desired.items_view() {
+        let owned = old.contains(p)
+        let excluded = if opt.dry && !opt.verify { owned } else { backup(p, -1)? == 1 }
+        // An existing exclusion may belong to the user or another utility.
+        if excluded && !owned { continue }
+        if !excluded {
+            if opt.details { std.sys.Stdio.write_out("+ $p\n")? }
+            if !opt.dry && backup(p, 1)? != 0 {
+                std.sys.Stdio.write_err_bytes("Cannot add exclusion: $p\n")?
+                errors += 1
+                if owned { next.push(p.clone()) }
+                continue
+            }
+            added += 1
+        }
+        if !opt.dry { next.push(p.clone()) }
+    }
+    if !opt.dry {
+        next.sort()
+        if next != cache.paths || cache.last_update == "never" {
+            let updated = Cache { paths: next, last_update: std.time.format_rfc3339(std.sys.Clock.wall()) }
+            save(opt.cache, std.json.encode(updated))?
+        }
+    }
+    let prefix = if opt.dry { "Dry run: " } else { "" }
+    std.sys.Stdio.write_out("${prefix}+$added -$removed ($errors errors)\n")?
+    if errors > 0 { fail invalid("some exclusions could not be updated") }
+}

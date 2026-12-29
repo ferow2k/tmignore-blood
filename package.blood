@@ -1,0 +1,12 @@
+Package {
+    name: "tmignore_blood"
+    version: "0.1.0"
+    entry: "tmignore_blood.main"
+    ffi: Ffi {
+        symbols: ["tmi_*", "fnmatch"]
+        macos: Link {
+            c_sources: ["native/macos.c"]
+            frameworks: ["CoreServices", "CoreFoundation"]
+        }
+    }
+}

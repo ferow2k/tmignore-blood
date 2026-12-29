@@ -1,0 +1,49 @@
+namespace tmignore_blood
+
+priv fn invalid(message: str) -> std.sys.IoError {
+    std.sys.io(.Invalid, message)
+}
+
+priv fn under(path: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        if path == root || root == "/" || (path.len() > root.len() && path.byte(root.len()) == '/' && path.starts_with(root)) { return true }
+    }
+    false
+}
+
+priv fn has_child(path: str, dirs: Vec<str>) -> bool {
+    for dir in dirs {
+        if dir.starts_with("$path/") { return true }
+    }
+    false
+}
+
+// Roots can overlap (especially after coalescing FSEvents). Once disjoint,
+// the traversal never needs to retain visited paths: it doesn't follow links.
+priv fn disjoint(roots: Vec<str>) -> Vec<str> {
+    let sorted = roots.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for root in sorted {
+        if !under(root, out) { out.push(root.clone()) }
+    }
+    out
+}
+
+priv fn inaccessible(path: str, skipped: std.Set<str>) -> bool {
+    if skipped.len() == 0 { return false }
+    let p = path.clone()
+    loop {
+        if skipped.contains(p) { return true }
+        let parent = std.path.parent(p) ?? break
+        if parent == p { break }
+        p = parent
+    }
+    false
+}
+
+test "scope boundaries and sibling names" {
+    assert under("/src/repo/out", ["/src/repo"])
+    assert !under("/src/repo-old/out", ["/src/repo"])
+    assert !under("/src/repo", ["/src/repo/sub"])
+}

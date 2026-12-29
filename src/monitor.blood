@@ -1,0 +1,79 @@
+namespace tmignore_blood
+
+// Rescan the outermost affected repository so a parent .gitignore can
+// change whether a nested repository is discoverable. Events outside repos
+// only require a walk of the changed directory (new/deleted repositories).
+priv fn affected(cfg: Config, events: str) -> Vec<str> needs { std.sys.Fs, Mac }
+    fails { std.sys.IoError } {
+    if events.is_empty() { return cfg.search_directories.clone() }
+    let roots: Vec<str> = []
+    let remote = remote_roots(cfg)
+    for raw in events.split("\0") {
+        if raw.is_empty() { continue }
+        let dir = std.path.normalize(raw)
+        if !under(dir, cfg.search_directories) || under(dir, cfg.ignored_directories) { continue }
+        let cursor = dir.clone()
+        let root = dir.clone()
+        for mount in remote {
+            if under(dir, [mount.clone()]) { root = mount.clone(); cursor = root.clone(); break }
+        }
+        while under(cursor, cfg.search_directories) {
+            if std.sys.Fs.exists(std.path.join(cursor, ".git"))? { root = cursor.clone() }
+            let parent = std.path.parent(cursor) ?? break
+            if parent == cursor { break }
+            cursor = parent
+        }
+        if !(std.sys.Fs.exists(root)?) { return cfg.search_directories.clone() }
+        if std.sys.Fs.stat(root)?.kind != .Dir || std.path.resolve(root)? != root { continue }
+        if !under(root, roots) { roots.push(root) }
+    }
+    roots
+}
+
+priv fn watch(cfg: Config, opt: Options) needs { Mac, std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError } {
+    let delay = cfg.debounce_duration
+    let ms = delay.ends_with("ms")
+    if !delay.ends_with("s") { fail invalid("debounce_duration expects seconds or milliseconds") }
+    let n = if ms { 2 } else { 1 }
+    let seconds = std.num.parse_f64(delay[0..delay.len()-n])? / (if ms { 1000.0 } else { 1.0 })
+    if !(seconds >= 0.0 && seconds <= 60.0) { fail invalid("invalid debounce_duration") }
+    provide { std.mem.Arena } {
+        for root in cfg.search_directories { Mac.watch(std.ffi.CStr.from_str(root)?, 0) }
+        let parent = std.path.resolve(std.path.parent(opt.config) ?? ".")?
+        Mac.watch(std.ffi.CStr.from_str(parent)?, 0)
+        for dir in cfg.ignored_directories {
+            if !under(parent, [dir.clone()]) { Mac.watch(std.ffi.CStr.from_str(dir)?, 1) }
+        }
+        if Mac.start(seconds) == 0 { fail invalid("FSEvents failed to start") }
+    }
+}
+
+priv fn monitor(opt: Options)
+    needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let previous = ""
+    let events = ""
+    loop {
+        let cfg = config(opt)?
+        let current = std.json.encode(cfg)
+        if previous != current {
+            watch(cfg, opt)?
+            previous = current
+            events = ""
+        }
+        let roots = affected(cfg, events)?
+        if !roots.is_empty() {
+            let scope: Vec<str> = if events.is_empty() { [] } else { roots.clone() }
+            cfg.search_directories = roots
+            let cache = load(opt.cache)?
+            let skipped: std.Set<str> = std.Set.new()
+            let discovered: Vec<str> = []
+            let paths = scan(cfg, opt.details, mut skipped, std.Set.new(), mut discovered)?
+            sync(opt, paths, cache, scope, skipped)?
+        }
+        let buffer: Vec<u8> = Vec.filled(524288, 0)
+        let n = Mac.wait(mut buffer)
+        events = std.text.from_utf8_slice(buffer[0..n]) ?? ""
+    }
+}

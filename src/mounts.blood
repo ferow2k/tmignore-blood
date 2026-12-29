@@ -1,0 +1,36 @@
+namespace tmignore_blood
+
+// Only the intersection with configured search roots is eligible. If the
+// mount table is unavailable, treat all roots as uncached for this run.
+priv fn remote_roots(cfg: Config) -> Vec<str> needs { Mac } {
+    let buffer: Vec<u8> = Vec.filled(65536, 0)
+    let n = Mac.remote_mounts(mut buffer)
+    let mounts = if n < 0 { "/" } else { std.text.from_utf8_slice(buffer[0..n.to_u64()]) ?? "/" }
+    mount_roots(cfg, mounts)
+}
+
+priv fn mount_roots(cfg: Config, mounts: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for dir in mounts.split("\0") {
+        if dir.is_empty() { continue }
+        for root in cfg.search_directories {
+            let path = if under(dir, [root.clone()]) { dir.clone() }
+                else if under(root, [dir.clone()]) { root.clone() }
+                else { continue }
+            if !under(path, cfg.ignored_directories) { out.push(path) }
+        }
+    }
+    disjoint(out)
+}
+
+test "network mounts are clipped to search roots and never cross into ignored trees" {
+    let cfg = Config {
+        search_directories: ["/home", "/mnt/share/project"]
+        ignored_directories: ["/home/downloads"]
+        whitelist_patterns: []
+    }
+    let mounts = "/home/network\0/home/network/nested\0/home/downloads/share\0/mnt/share\0/home2\0"
+    assert mount_roots(cfg, mounts) == ["/home/network", "/mnt/share/project"]
+    assert mount_roots(cfg, "/") == cfg.search_directories
+    assert mount_roots(cfg, "").is_empty()
+}

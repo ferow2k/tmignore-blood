@@ -1,0 +1,73 @@
+namespace tmignore_blood
+
+priv const HELP: str = """
+tmignore-blood 0.1.0 — keep Git-ignored files out of Time Machine
+Usage: tmignore-blood [--config FILE] [--cache FILE] [-v] COMMAND
+  run                      [--dry-run [-0]] [--verify] [--details] [--full] [--update-index]
+  monitor | reset          [--dry-run] [--verify] [--details]
+  check PATH...            compare Git rules, cache and Time Machine
+  list [-0|--zero-separator]
+  import [RUST_CACHE_DB]   copy tmignore-rs paths to a new cache
+  stats size [-h|--humanize] | stats last-update
+  path config | path cache
+"""
+
+priv struct Options {
+    home: str
+    config: str
+    cache: str
+    args: Vec<str> = []
+    dry: bool = false
+    verify: bool = false
+    full: bool = false
+    update_index: bool = false
+    details: bool = false
+    zero: bool = false
+    human: bool = false
+}
+
+priv fn parse(args: Vec<str>, home: str) -> Options fails { std.sys.IoError } {
+    let opt = Options {
+        home: home.clone()
+        config: "$home/.config/tmignore-blood/config.json"
+        cache: "$home/Library/Caches/tmignore-blood/cache.json"
+    }
+    let i: u64 = 0
+    let literal = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if literal { opt.args.push(arg); continue }
+        match arg {
+            "--" => { literal = true }
+            "-V" | "--version" => { opt.args = ["version"]; return opt }
+            "help" | "--help" => { opt.args = ["help"]; return opt }
+            "--config" | "--cache" => {
+                if i == args.len() { fail invalid("missing value for $arg") }
+                let value = expand(args[i], home)
+                if arg == "--config" { opt.config = value } else { opt.cache = value }
+                i += 1
+            }
+            "--dry-run" => { opt.dry = true }
+            "--verify" => { opt.verify = true }
+            "--full" => { opt.full = true }
+            "--update-index" => { opt.update_index = true }
+            "--details" | "--verbose" | "-v" => { opt.details = true }
+            "--zero-separator" | "-0" => { opt.zero = true }
+            "--humanize" | "-h" => { opt.human = true }
+            _ => {
+                if arg.starts_with("-") { fail invalid("unknown option: $arg") }
+                opt.args.push(arg)
+            }
+        }
+    }
+    if opt.args.is_empty() { opt.args.push("help") }
+    opt
+}
+
+test "arguments after double dash are literal paths" {
+    let opt = parse(["--config", "~/rules", "check", "--", "--dry-run"], "/home/me")?
+    assert opt.config == "/home/me/rules"
+    assert opt.args[1] == "--dry-run"
+    assert !opt.dry
+}

@@ -1,0 +1,53 @@
+namespace tmignore_blood
+
+priv fn total(paths: Vec<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending = paths.clone()
+    let seen: std.Set<str> = std.Set.new()
+    let size: u64 = 0
+    while !pending.is_empty() {
+        let path = pending.pop() ?? break
+        if !seen.insert(path.clone()) { continue }
+        let stat = std.sys.Fs.stat(path) ?? continue
+        if stat.kind == .File { size += stat.len }
+        if stat.kind == .Dir {
+            for entry in std.sys.Fs.list(path)? { pending.push(std.path.join(path, entry.name)) }
+        }
+    }
+    size
+}
+
+priv fn pretty(size: u64) -> str {
+    let units: Vec<str> = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let i: u64 = 0
+    let divisor: u64 = 1
+    while size / divisor >= 1024 { divisor *= 1024; i += 1 }
+    "${size / divisor}.${(size % divisor) * 10 / divisor} ${units[i]}"
+}
+
+priv fn check_paths(opt: Options, cfg: Config, cache: Cache)
+    needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let skipped: std.Set<str> = std.Set.new()
+    let targets: Vec<str> = []
+    let ancestors: std.Set<str> = std.Set.new()
+    for arg in opt.args.slice(1, opt.args.len()) {
+        let path = std.path.resolve(expand(arg, opt.home))?
+        targets.push(path.clone())
+        // Visit the whole chain, not just the nearest repository: a parent
+        // can exclude the directory containing a nested worktree.
+        while ancestors.insert(path.clone()) {
+            path = std.path.parent(path) ?? break
+        }
+    }
+    let discovered: Vec<str> = []
+    let paths = scan(cfg, false, mut skipped, ancestors, mut discovered)?
+    for p in targets {
+        let rules = if inaccessible(p, skipped) { "unknown (scan skipped)" } else { "included" }
+        for path in paths.items_view() {
+            if path == p || p.starts_with("$path/") { rules = "excluded by '$path'"; break }
+        }
+        let listed = if under(p, cache.paths) { "listed" } else { "not listed" }
+        let status = match backup(p, -1)? { 1 => "excluded", 0 => "included", _ => "unknown" }
+        std.sys.Stdio.write_out("$p\n  Rules: $rules\n  Exclusion list: $listed\n  Time Machine: $status\n")?
+    }
+}

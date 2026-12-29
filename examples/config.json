@@ -1,0 +1,7 @@
+{
+  "search_directories": ["~/Projects"],
+  "ignored_directories": ["~/Projects/archive"],
+  "whitelist_patterns": ["*.keep", "*/important.log"],
+  "threads": 4,
+  "debounce_duration": "2s"
+}

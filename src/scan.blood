@@ -1,0 +1,104 @@
+namespace tmignore_blood
+
+@derive(std.Default)
+priv struct Listing {
+    children: Vec<str> = []
+    repo: bool = false
+    unreadable: bool = false
+}
+
+priv fn list_children(dir: str) -> Listing needs { std.os.Libc } {
+    let entries = std.os.list_dir(dir) ?? return Listing { unreadable: true }
+    let listing = Listing {}
+    for entry in entries {
+        if entry.name == ".git" {
+            listing.repo = entry.kind == .Dir || entry.kind == .File
+        } else if entry.kind == .Dir {
+            listing.children.push(std.path.join(dir, entry.name))
+        }
+    }
+    listing
+}
+
+// Batch directory reads and defer repository children until Git has supplied
+// the paths to prune. Keep the frontier depth-first rather than level-wide.
+priv fn scan(cfg: Config, details: bool, mut skipped: std.Set<str>, ancestors: std.Set<str>, mut discovered: Vec<str>) -> std.Set<str>
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let paths: std.Set<str> = std.Set.new()
+    let remote = remote_roots(cfg)
+    let pending = disjoint(cfg.search_directories)
+    let width = if cfg.threads == 0 { 16 } else { std.num.min(cfg.threads, 64) }
+    let batch = width * 32
+    while !pending.is_empty() {
+        let repos: Vec<str> = []
+        let commands: Vec<std.sys.Command> = []
+        let deferred: Vec<Vec<str>> = []
+        while repos.len() < width && !pending.is_empty() {
+            let dirs: Vec<str> = []
+            while dirs.len() < batch {
+                let dir = pending.pop() ?? break
+                if ancestors.len() != 0 && !ancestors.contains(dir) { continue }
+                if !paths.contains(dir) && !under(dir, cfg.ignored_directories) { dirs.push(dir) }
+            }
+            let listings = std.tasks.for_n_bounded(dirs.len(), width) { i => list_children(dirs[i]) }
+            for i in 0..dirs.len() {
+                let dir = dirs[i].clone()
+                let listing = listings.take(i) ?? fail invalid("directory scan returned incomplete results")
+                // Some virtual mounts intermittently reject concurrent reads.
+                // Retry on the coordinator after all listing workers join.
+                if listing.unreadable { listing = list_children(dir) }
+                if listing.unreadable {
+                    if cfg.search_directories.contains(dir) { fail invalid("unreadable search directory: $dir") }
+                    let _ = skipped.insert(dir.clone())
+                    if details { std.sys.Stdio.write_err_bytes("Skipping unreadable $dir\n")? }
+                    continue
+                }
+                if listing.repo {
+                    discovered.push(dir.clone())
+                    repos.push(dir.clone())
+                    commands.push(git(dir))
+                    deferred.push(move listing.children)
+                } else {
+                    pending.append_move(move listing.children)
+                }
+            }
+        }
+        if repos.is_empty() { continue }
+        let results = std.sys.run_capture_batch(commands, width)?
+        for i in 0..repos.len() {
+            // NFS can return a partial listing even on exit 0. Confirm the
+            // whole NUL-delimited result after the concurrent batch drains.
+            // Never union inconsistent snapshots: that would revive deletions.
+            let network = under(repos[i], remote)
+            if network {
+                let confirmed = std.sys.run_bytes(commands[i], 0)?
+                if confirmed.status != (std.sys.Exit.Code { code: 0 }) ||
+                    results[i].status != confirmed.status || results[i].stdout != confirmed.stdout {
+                    let retry = std.sys.run_bytes(commands[i], 0)?
+                    if retry.status == (std.sys.Exit.Code { code: 0 }) &&
+                        confirmed.status == retry.status && confirmed.stdout != retry.stdout {
+                        fail invalid("unstable network repository: ${repos[i]}")
+                    }
+                    confirmed = retry
+                }
+                let _ = results.replace(i, confirmed) ?? fail invalid("missing Git result")
+            }
+            if results[i].truncated || results[i].spawn.is_some() {
+                fail invalid("Git failed to start or exceeded capture limit in ${repos[i]}")
+            }
+            if results[i].status != (std.sys.Exit.Code { code: 0 }) {
+                let _ = skipped.insert(repos[i].clone())
+                let why = std.text.from_utf8_lossy(results[i].stderr)
+                std.sys.Stdio.write_err_bytes("Skipping ${repos[i]}: ${why.trim()}\n")?
+                if network { continue }
+            } else {
+                if details { std.sys.Stdio.write_out("repo ${repos[i]}\n")? }
+                collect(repos[i], results[i], cfg, mut paths)?
+            }
+            let children = deferred.take(i) ?? fail invalid("missing repository children")
+            pending.append_move(move children)
+        }
+    }
+    paths
+}

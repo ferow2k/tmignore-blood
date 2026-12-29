@@ -1,0 +1,54 @@
+namespace tmignore_blood
+
+@derive(std.Json)
+priv struct Config {
+    search_directories: Vec<str>
+    ignored_directories: Vec<str>
+    whitelist_patterns: Vec<str>
+    threads: u64 = 4
+    debounce_duration: str = "2s"
+}
+
+priv fn expand(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2..].clone()) }
+    path.clone()
+}
+
+priv fn config(opt: Options) -> Config needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cfg = Config {
+        search_directories: ["~"]
+        ignored_directories: ["~/.Trash", "~/Applications", "~/Downloads", "~/Library",
+            "~/Music/Music", "~/Music/iTunes", "~/Pictures/Photos Library.photoslibrary"]
+        whitelist_patterns: []
+    }
+    if std.sys.Fs.exists(opt.config)? {
+        cfg = std.json.decode(std.sys.Fs.read_text(opt.config)?)?
+    } else {
+        let source = "${opt.home}/.config/tmignore-rs/config.json"
+        if opt.config != "${opt.home}/.config/tmignore-blood/config.json" {
+            fail invalid("configuration not found: ${opt.config}")
+        }
+        if std.sys.Fs.exists(source)? { cfg = std.json.decode(std.sys.Fs.read_text(source)?)? }
+        if !opt.dry && (opt.args[0] == "run" || opt.args[0] == "monitor") {
+            save(opt.config, std.json.encode(cfg))?
+        }
+    }
+    if cfg.search_directories.is_empty() { fail invalid("empty search_directories") }
+    let roots: Vec<str> = []
+    for dir in cfg.search_directories {
+        if dir.is_empty() { fail invalid("empty search directory") }
+        let root = std.path.resolve(expand(dir, opt.home))?
+        if std.sys.Fs.stat(root)?.kind != .Dir { fail invalid("not a directory: $root") }
+        roots.push(root)
+    }
+    cfg.search_directories = roots
+    let ignored: Vec<str> = []
+    for dir in cfg.ignored_directories {
+        if dir.is_empty() { fail invalid("empty ignored directory") }
+        ignored.push(std.path.resolve(expand(dir, opt.home))?)
+    }
+    cfg.ignored_directories = ignored
+    cfg
+}

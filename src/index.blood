@@ -1,0 +1,178 @@
+namespace tmignore_blood
+
+// A snapshot of Git rules, separate from the exclusions owned by this tool.
+// The cursor precedes discovery: changes during a scan are replayed next time.
+@derive(std.Json)
+priv struct Index {
+    signature: str
+    cursor: u64
+    scanned: i64
+    repos: Vec<str>
+    paths: Vec<str>
+    skipped: Vec<str>
+}
+
+priv fn signature(cfg: Config, home: str) -> str
+    needs { Mac, std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed } {
+    let key = "v2:${Mac.boot()}:${std.json.encode(cfg)}"
+    for root in cfg.search_directories {
+        let st = std.sys.Fs.stat(root)?
+        key.push(":${st.dev}:${st.inode}")
+    }
+    // Global ignore files may be outside the watched roots.
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let files: Vec<str> = ["$home/.gitconfig", "$xdg/git/config", "$xdg/git/ignore", "/etc/gitconfig"]
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["config", "--global", "--path", "--get", "core.excludesFile"]
+    let result = std.sys.run_bytes(cmd, 8192)?
+    if result.status == (std.sys.Exit.Code { code: 0 }) {
+        files.push(std.text.from_utf8_slice(result.stdout)?.trim())
+    }
+    for file in files {
+        let st = std.sys.Fs.stat(file) ?? continue
+        key.push(":$file:${st.inode}:${st.changed.ns}")
+    }
+    key
+}
+
+priv fn replay(cfg: Config, since: u64, remote: Vec<str>) -> Option<str> needs { Mac } fails { std.Malformed } {
+    let local = cfg.search_directories.filter { root => !under(root, remote) }
+    if local.is_empty() { return .Some("") }
+    provide { std.mem.Arena } {
+        for root in local { Mac.watch(std.ffi.CStr.from_str(root)?, 0) }
+        for dir in cfg.ignored_directories { Mac.watch(std.ffi.CStr.from_str(dir)?, 1) }
+        for dir in remote { Mac.watch(std.ffi.CStr.from_str(dir)?, 1) }
+    }
+    let buffer: Vec<u8> = Vec.filled(1048576, 0)
+    let n = Mac.replay(since, mut buffer)
+    if n < 0 { return .None }
+    let events = std.text.from_utf8_slice(buffer[0..n.to_u64()]) ?? return .None
+    .Some(events)
+}
+
+// Old and new names both invalidate a moved subtree. A deleted directory
+// contributes to the invalidation set even though it cannot be walked.
+priv fn dirty(cfg: Config, index: Index, events: str) -> Vec<str> needs { std.os.Libc } {
+    let repos: std.Set<str> = std.Set.new()
+    for repo in index.repos { let _ = repos.insert(repo.clone()) }
+    let changed: std.Set<str> = std.Set.new()
+    // Access can recover without a filesystem event. Failed Git commands
+    // already have a repository marker; retry those on events or --full.
+    for dir in index.skipped {
+        if !repos.contains(dir) && !list_children(dir).unreadable {
+            let _ = changed.insert(dir.clone())
+        }
+    }
+    for event in events.split("\0") {
+        if event.is_empty() { continue }
+        let path = std.path.normalize(event[1..].clone())
+        if !under(path, cfg.search_directories) || under(path, cfg.ignored_directories) { continue }
+        let marker = path.ends_with("/.git")
+        let file = event.starts_with("F")
+        let root = if marker || file { std.path.parent(path) ?? path.clone() } else { path.clone() }
+        let cursor = root.clone()
+        let relevant = marker || !file
+        while under(cursor, cfg.search_directories) {
+            if repos.contains(cursor) {
+                root = cursor.clone()
+                relevant = true
+            }
+            let parent = std.path.parent(cursor) ?? break
+            if parent == cursor { break }
+            cursor = parent
+        }
+        if relevant { let _ = changed.insert(root.clone()) }
+    }
+    disjoint(changed.items())
+}
+
+priv fn previous_index(file: str, key: str, now: i64, cursor: u64, cfg: Config) -> Option<Index>
+    needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    let index: Index = std.json.decode(text) ?? return .None
+    if index.signature != key || index.cursor == 0 || index.cursor > cursor ||
+        index.scanned <= 0 || index.scanned > now || now - index.scanned >= 86400000000000 {
+        return .None
+    }
+    for dir in index.skipped {
+        if !under(dir, cfg.search_directories) || dir.contains("\0") || std.path.normalize(dir) != dir {
+            return .None
+        }
+    }
+    for p in index.paths {
+        if !under(p, cfg.search_directories) || under(p, cfg.ignored_directories) ||
+            p.contains("\0") || std.path.normalize(p) != p || cfg.search_directories.contains(p) {
+            return .None
+        }
+    }
+    .Some(index)
+}
+
+priv fn run_once(opt: Options, move cfg: Config, cache: Cache)
+    needs { Mac, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let file = "${opt.cache}.index"
+    let cursor = Mac.cursor()
+    let now = std.sys.Clock.wall().ns
+    let remote = remote_roots(cfg)
+    let key = signature(cfg, opt.home)?
+    key.push(std.json.encode(remote))
+    let index = Index { signature: key.clone(), cursor, scanned: now, repos: [], paths: [], skipped: [] }
+    let changed = cfg.search_directories.clone()
+    let full = true
+    if !opt.full && Mac.boot() != 0 {
+        if previous_index(file, key, now, cursor, cfg) is .Some(old) {
+            if replay(cfg, old.cursor, remote)? is .Some(events) {
+                let batch = events.clone()
+                // Always revisit network trees, even with no events. Route
+                // through dirty() so enclosing Git rules still prune them.
+                for dir in remote { batch.push("D$dir\0") }
+                changed = dirty(cfg, old, batch)
+                index = old
+                full = false
+            }
+        }
+    }
+    if opt.details || opt.zero {
+        let mode = if full { "full" } else { "incremental" }
+        let message = "Scan: $mode (${changed.len()} roots)\n"
+        if opt.zero { std.sys.Stdio.write_err_bytes(message)? } else { std.sys.Stdio.write_out(message)? }
+    }
+    let roots: Vec<str> = []
+    for dir in changed {
+        if !std.sys.Fs.exists(dir)? {
+            if remote.contains(dir) { fail invalid("network root unavailable: $dir") }
+            continue
+        }
+        if std.sys.Fs.stat(dir)?.kind == .Dir && std.path.resolve(dir)? == dir { roots.push(dir.clone()) }
+    }
+    let repos: Vec<str> = []
+    let skipped: std.Set<str> = std.Set.new()
+    cfg.search_directories = roots
+    let paths = scan(cfg, opt.details && !opt.zero, mut skipped, std.Set.new(), mut repos)?
+    for dir in index.repos {
+        if !under(dir, changed) { repos.push(dir.clone()) }
+    }
+    for dir in index.skipped {
+        if !under(dir, changed) { let _ = skipped.insert(dir.clone()) }
+    }
+    for p in index.paths {
+        if !under(p, changed) { let _ = paths.insert(p.clone()) }
+    }
+    if opt.zero {
+        // The index intentionally omits network paths. Export the actual
+        // combined result for shadow checks, including names with newlines.
+        for p in paths.items_view() { std.sys.Stdio.write_out("$p\0")? }
+        std.sys.Stdio.write_err_bytes("Skipped: ${skipped.len()}\n")?
+    } else {
+        sync(opt, paths, cache, [], skipped)?
+    }
+    if (!opt.dry || opt.update_index) && (full || !changed.is_empty()) {
+        index.cursor = cursor
+        index.repos = repos.filter { dir => !under(dir, remote) }
+        index.paths = paths.items().filter { p => !under(p, remote) }
+        index.skipped = skipped.items().filter { dir => !under(dir, remote) }
+        save(file, std.json.encode(index))?
+    }
+}

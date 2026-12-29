@@ -1,0 +1,14 @@
+namespace tmignore_blood
+
+priv extern service Mac {
+    fn backup(path: std.ffi.CStr, action: i32) -> i32 = "tmi_backup"
+    fn matches(pattern: std.ffi.CStr, path: std.ffi.CStr, flags: i32) -> i32 = "fnmatch"
+    fn lock(path: std.ffi.CStr) -> i32 = "tmi_lock"
+    fn watch(path: std.ffi.CStr, skip: i32) = "tmi_watch_path"
+    fn start(delay: f64) -> i32 = "tmi_start"
+    fn wait(mut buffer: [u8]) -> u64 = "tmi_wait"
+    fn cursor() -> u64 = "tmi_cursor"
+    fn remote_mounts(mut buffer: [u8]) -> i64 = "tmi_remote_mounts"
+    fn boot() -> i64 = "tmi_boot"
+    fn replay(since: u64, mut buffer: [u8]) -> i64 = "tmi_replay"
+}

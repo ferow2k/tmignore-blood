@@ -1,0 +1,56 @@
+namespace tmignore_blood
+
+priv fn allowed(path: str, patterns: Vec<str>) -> bool needs { Mac } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path)?
+        for pattern in patterns {
+            if Mac.matches(std.ffi.CStr.from_str(pattern)?, name, 0) == 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn git(repo: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["-c", "core.fsmonitor=", "-C", repo.clone(), "ls-files",
+                "--directory", "--exclude-standard", "--ignored", "--others", "-z"]
+    cmd
+}
+
+priv fn collect(repo: str, output: std.sys.BytesOutput, cfg: Config, mut paths: std.Set<str>)
+    needs { Mac, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let candidates: Vec<str> = []
+    let protected: std.Set<str> = std.Set.new()
+    for item in std.text.from_utf8_slice(output.stdout)?.split("\0") {
+        if item.is_empty() { continue }
+        let path = std.path.normalize(std.path.join(repo, item))
+        if !path.starts_with("$repo/") || under(path, cfg.ignored_directories) { continue }
+        // NFS lookups can briefly return ENOENT for an entry just listed by Git.
+        let st = std.sys.Fs.stat(path) ?? std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path)
+        }
+        if st.kind == .Symlink { continue }
+        if !cfg.whitelist_patterns.is_empty() && allowed(path, cfg.whitelist_patterns)? {
+            let parent = path.clone()
+            while parent != repo {
+                let _ = protected.insert(parent.clone())
+                parent = std.path.parent(parent) ?? repo.clone()
+            }
+        } else {
+            candidates.push(path)
+        }
+    }
+    for path in candidates {
+        if !protected.contains(path) && !has_child(path, cfg.ignored_directories) {
+            let _ = paths.insert(path.clone())
+        }
+    }
+}
+
+test "glob whitelist applies to absolute paths" {
+    provide { Mac } {
+        assert allowed("/src/repo/cache/keep.db", ["*.db"])?
+        assert !allowed("/src/repo/cache/other.db", ["*/keep.db"])?
+    }
+}
